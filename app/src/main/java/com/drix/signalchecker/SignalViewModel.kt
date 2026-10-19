@@ -24,6 +24,7 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.core.content.edit
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,8 +36,18 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
     private val context: Context get() = getApplication<Application>()
     private val subscriptions = context.getSystemService(SubscriptionManager::class.java)
     private val telephony = context.getSystemService(TelephonyManager::class.java)
-    private val mutableState = MutableStateFlow(MeterState())
+    private val preferences = context.getSharedPreferences("display", Context.MODE_PRIVATE)
+    private val initialSource = SignalSource.entries.firstOrNull { it.name == preferences.getString("source", null) } ?: SignalSource.CELLULAR
+    private val mutableState = MutableStateFlow(MeterState(source = initialSource))
     val state = mutableState.asStateFlow()
+    private val mutableDarkTheme = MutableStateFlow(preferences.getBoolean("dark_theme", true))
+    val darkTheme = mutableDarkTheme.asStateFlow()
+    private val wifiMonitor = WifiMonitor(context) { status, sample ->
+        if (started && state.value.source == SignalSource.WIFI) {
+            mutableState.update { it.copy(status = status, reading = sample?.reading,
+                reportedAt = sample?.reportedAt, wifiFrequency = sample?.frequency) }
+        }
+    }
     private var started = false
     private var subscriptionListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
     private var receiverRegistered = false
@@ -52,6 +63,10 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
     fun start() {
         if (started) return
         started = true
+        if (state.value.source == SignalSource.WIFI) {
+            wifiMonitor.start()
+            return
+        }
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
             clear(MeterStatus.UNSUPPORTED)
             return
@@ -83,6 +98,7 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stop() {
         started = false
+        wifiMonitor.stop()
         detachRadio()
         subscriptionListener?.let { subscriptions.removeOnSubscriptionsChangedListener(it) }
         subscriptionListener = null
@@ -95,8 +111,23 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
         start()
     }
 
+    fun selectSource(source: SignalSource) {
+        if (source == state.value.source) return
+        val wasStarted = started
+        stop()
+        mutableState.update { it.copy(source = source, status = MeterStatus.WAITING,
+            reading = null, reportedAt = null, wifiFrequency = null) }
+        preferences.edit { putString("source", source.name) }
+        if (wasStarted) start()
+    }
+
+    fun toggleTheme() {
+        mutableDarkTheme.value = !mutableDarkTheme.value
+        preferences.edit { putBoolean("dark_theme", mutableDarkTheme.value) }
+    }
+
     fun selectSim(id: Int) {
-        if (id == state.value.selectedId || state.value.sims.none { it.id == id }) return
+        if (state.value.source != SignalSource.CELLULAR || id == state.value.selectedId || state.value.sims.none { it.id == id }) return
         mutableState.update { it.copy(selectedId = id, reading = null, reportedAt = null) }
         if (started) observeSelectedSim()
     }
@@ -106,7 +137,7 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
 
     @SuppressLint("MissingPermission")
     private fun reloadSims(force: Boolean = false) {
-        if (!started) return
+        if (!started || state.value.source != SignalSource.CELLULAR) return
         if (!hasPermission()) {
             detachRadio()
             clear(MeterStatus.PERMISSION)
@@ -211,7 +242,7 @@ class SignalViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun clear(status: MeterStatus) {
         mutableState.update {
-            if (status == MeterStatus.PERMISSION || status == MeterStatus.UNSUPPORTED) MeterState(status = status)
+            if (status == MeterStatus.PERMISSION || status == MeterStatus.UNSUPPORTED) MeterState(status = status, source = it.source)
             else it.copy(status = status, reading = null, reportedAt = null)
         }
     }

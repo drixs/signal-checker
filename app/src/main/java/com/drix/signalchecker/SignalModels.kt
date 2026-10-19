@@ -10,7 +10,8 @@ enum class SignalMetric(val network: String, val label: String, val weak: Int, v
     WCDMA("3G", "RSCP", -115, -75, -120..-24),
     TDSCDMA("3G", "RSCP", -110, -70, -120..-24),
     GSM("2G", "RSSI", -110, -70, -113..-51),
-    CDMA("CDMA", "RSSI", -110, -75, -120..-30);
+    CDMA("CDMA", "RSSI", -110, -75, -120..-30),
+    WIFI("Wi-Fi", "RSSI", -90, -50, -126..-1);
 }
 
 data class RadioReading(val dbm: Int, val metric: SignalMetric) {
@@ -29,16 +30,46 @@ object SignalScale {
 
     // Use a fixed technology priority; never compare unlike dBm metrics by magnitude.
     fun select(readings: List<RadioReading>): RadioReading? = readings
-        .filter { percent(it.dbm, it.metric) != null }
+        .filter { it.metric != SignalMetric.WIFI && percent(it.dbm, it.metric) != null }
         .minByOrNull { it.metric.ordinal }
 }
 
 data class SimOption(val id: Int, val slot: Int, val name: String, val isDataSim: Boolean)
-enum class MeterStatus { PERMISSION, UNSUPPORTED, NO_SIM, WAITING, LIVE, UNAVAILABLE, NO_SERVICE, AIRPLANE, ERROR }
+enum class SignalSource { CELLULAR, WIFI }
+enum class MeterStatus { PERMISSION, UNSUPPORTED, NO_SIM, WAITING, LIVE, UNAVAILABLE, NO_SERVICE, AIRPLANE, ERROR, WIFI_OFF, WIFI_DISCONNECTED }
 data class MeterState(
     val sims: List<SimOption> = emptyList(),
     val selectedId: Int? = null,
     val status: MeterStatus = MeterStatus.PERMISSION,
     val reading: RadioReading? = null,
     val reportedAt: Long? = null,
+    val source: SignalSource = SignalSource.CELLULAR,
+    val wifiFrequency: Int? = null,
 )
+
+fun wifiBand(frequency: Int?): String? = when (frequency) {
+    in 2400..2500 -> "2.4 GHz"
+    in 4900..5895 -> "5 GHz"
+    in 5925..7125 -> "6 GHz"
+    in 58320..70200 -> "60 GHz"
+    else -> null
+}
+
+data class WifiSample(val reading: RadioReading?, val frequency: Int?, val internetCapable: Boolean, val reportedAt: Long?)
+
+/** Keeps a disappearing network from leaving its signal on screen. Contains no Android objects. */
+internal class WifiSamples {
+    private val networks = linkedMapOf<Long, WifiSample>()
+    val current: WifiSample? get() = networks.values.firstOrNull { it.internetCapable } ?: networks.values.firstOrNull()
+
+    fun update(id: Long, rssi: Int?, frequency: Int?, internetCapable: Boolean, at: Long) {
+        val reading = rssi?.takeIf { SignalScale.percent(it, SignalMetric.WIFI) != null }?.let { RadioReading(it, SignalMetric.WIFI) }
+        val previous = networks[id]
+        // A validation/capability change is not evidence of a new RSSI measurement.
+        val timestamp = if (reading == null) null else if (previous?.reading == reading && previous.frequency == frequency) previous.reportedAt else at
+        networks[id] = WifiSample(reading, frequency, internetCapable, timestamp)
+    }
+
+    fun remove(id: Long) { networks.remove(id) }
+    fun clear() { networks.clear() }
+}
